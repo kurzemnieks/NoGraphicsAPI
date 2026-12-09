@@ -276,6 +276,7 @@ struct CommandBuffer
     bool ended = false;
     bool render_continuation = false;
     bool acquired = false;
+    Swapchain* swapchain = nullptr; // the swapchain this buffer acquired, until submit_and_present
     const PSO* pso = nullptr;
 };
 
@@ -315,6 +316,20 @@ struct CommandPool
     DepthStateChunk* depth_states = nullptr;
 };
 
+// A window's layer: DeviceDesc::window's (Device::own) or create_swapchain's.
+struct Swapchain
+{
+    Device* device = nullptr;
+    CAMetalLayer* layer = nil;
+    Format format = Format::bgra8_unorm;
+    ColorSpace color_space = ColorSpace::srgb;
+    bool display_sync = true;
+    bool display_link_drawable = false;
+    id<CAMetalDrawable> drawable = nil;
+    CommandBuffer* acquired = nullptr;
+    RenderView drawable_view = {};
+};
+
 struct Device
 {
     id<MTLDevice> metal = nil;
@@ -324,13 +339,10 @@ struct Device
     id<MTLCommandQueue> presentation_queue = nil;
     id<MTLEvent> presentation_ready = nil;
     id<MTLEvent> presentation_done = nil;
-    CAMetalLayer* layer = nil;
-    bool display_sync = true;
     double present_interval = 0.0;
-    bool display_link_drawable = false;
-    id<CAMetalDrawable> drawable = nil;
-    CommandBuffer* acquired = nullptr;
-    RenderView drawable_view = {};
+    Swapchain own = {}; // DeviceDesc::window's; its layer is nil for a headless device
+    uint32 acquired_count = 0; // swapchains acquired and not yet presented
+    uint32 extra_swapchain_count = 0;
     DeviceCaps caps = {};
     char name[256] = {};
     os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
@@ -718,20 +730,23 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         };
         if (desc.window)
         {
-            device->layer = [(CAMetalLayer*)desc.window retain];
-            device->display_sync = desc.vsync;
+            device->own.device = device;
+            device->own.layer = [(CAMetalLayer*)desc.window retain];
+            device->own.format = swapchain_format;
+            device->own.color_space = desc.swapchain_color_space;
+            device->own.display_sync = desc.vsync;
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            device->layer.device = device->metal;
-            configure_presentation(device->layer, swapchain_format, desc.swapchain_color_space);
-            device->layer.maximumDrawableCount = desc.desired_swapchain_image_count < 3 ? 2 : 3;
-            [device->queues[0].queue addResidencySet:device->layer.residencySet];
-            device->layer.framebufferOnly = YES;
+            device->own.layer.device = device->metal;
+            configure_presentation(device->own.layer, swapchain_format, desc.swapchain_color_space);
+            device->own.layer.maximumDrawableCount = desc.desired_swapchain_image_count < 3 ? 2 : 3;
+            [device->queues[0].queue addResidencySet:device->own.layer.residencySet];
+            device->own.layer.framebufferOnly = YES;
 #if TARGET_OS_OSX
-            device->layer.displaySyncEnabled = desc.vsync;
+            device->own.layer.displaySyncEnabled = desc.vsync;
             if (desc.steam_overlay_compatibility)
             {
-                device->layer.framebufferOnly = NO;
+                device->own.layer.framebufferOnly = NO;
                 device->presentation_queue = [device->metal newCommandQueue];
                 device->presentation_ready = [device->metal newEvent];
                 device->presentation_done = [device->metal newEvent];
@@ -755,13 +770,13 @@ void destroy_device(Device* device) noexcept
     @autoreleasepool
     {
         if (!device) return;
-        assert(!device->drawable);
-        if (device->layer) [device->queues[0].queue removeResidencySet:device->layer.residencySet];
-        [device->drawable release];
+        assert(!device->own.drawable && !device->extra_swapchain_count && "destroy every create_swapchain swapchain before its device");
+        if (device->own.layer) [device->queues[0].queue removeResidencySet:device->own.layer.residencySet];
+        [device->own.drawable release];
         [device->presentation_queue release];
         [device->presentation_ready release];
         [device->presentation_done release];
-        [device->layer release];
+        [device->own.layer release];
         for (uint32 i = 0; i < device->caps.queue_count; ++i)
         {
             Queue& queue = device->queues[i];
@@ -812,24 +827,32 @@ bool supports_texture_format(const Device* device, Format format, TextureUsage u
 
 Error set_swapchain_format(Device* device, Format format, ColorSpace color_space) noexcept
 {
-    assert(device && !device->drawable && !device->acquired);
+    assert(device && !device->own.drawable && !device->own.acquired);
     @autoreleasepool
     {
-        if (!device->layer || !presentation_format_supported(format, color_space)) return Error::unsupported;
-        if (device->layer.pixelFormat == pixel_format(format)
-            && bool(device->layer.wantsExtendedDynamicRangeContent) == (color_space == ColorSpace::extended_srgb_linear)) return Error::none;
-        configure_presentation(device->layer, format, color_space);
+        if (!device->own.layer || !presentation_format_supported(format, color_space)) return Error::unsupported;
+        if (device->own.layer.pixelFormat == pixel_format(format)
+            && bool(device->own.layer.wantsExtendedDynamicRangeContent) == (color_space == ColorSpace::extended_srgb_linear)) return Error::none;
+        configure_presentation(device->own.layer, format, color_space);
+        device->own.format = format;
+        device->own.color_space = color_space;
         return Error::none;
     }
 }
 
 Error set_swapchain_vsync(Device* device, bool enabled) noexcept
 {
-    assert(device && !device->drawable && !device->acquired);
-    if (!device->layer) return Error::unsupported;
+    assert(device);
+    if (!device->own.layer) return Error::unsupported;
+    return set_swapchain_vsync(&device->own, enabled);
+}
+
+Error set_swapchain_vsync(Swapchain* swapchain, bool enabled) noexcept
+{
+    assert(swapchain && swapchain->layer && !swapchain->drawable && !swapchain->acquired);
 #if TARGET_OS_OSX
-    device->layer.displaySyncEnabled = enabled;
-    device->display_sync = enabled;
+    swapchain->layer.displaySyncEnabled = enabled;
+    swapchain->display_sync = enabled;
     return Error::none;
 #else
     return enabled ? Error::none : Error::unsupported;
@@ -839,15 +862,80 @@ Error set_swapchain_vsync(Device* device, bool enabled) noexcept
 bool set_present_interval(Device* device, uint64 nanoseconds) noexcept
 {
     device->present_interval = double(nanoseconds) * 1.0e-9;
-    return device->layer && device->display_sync;
+    return device->own.layer && device->own.display_sync;
 }
 
 uint32x2 get_drawable_extent(Device* device) noexcept
 {
+    if (!device->own.layer) return {};
+    return get_swapchain_extent(&device->own);
+}
+
+uint32x2 get_swapchain_extent(Swapchain* swapchain) noexcept
+{
     @autoreleasepool
     {
-        if (!device->layer) return {};
-        return {.x = static_cast<uint32>(device->layer.drawableSize.width), .y = static_cast<uint32>(device->layer.drawableSize.height)};
+        assert(swapchain && swapchain->layer);
+        return {.x = static_cast<uint32>(swapchain->layer.drawableSize.width), .y = static_cast<uint32>(swapchain->layer.drawableSize.height)};
+    }
+}
+
+Swapchain* get_device_swapchain(Device* device) noexcept
+{
+    assert(device);
+    return device->own.layer ? &device->own : nullptr;
+}
+
+Swapchain* create_swapchain(Device* device, const SwapchainDesc& desc) noexcept
+{
+    assert(device && desc.window && device->own.layer && "create_swapchain needs a device created with a window");
+#if !TARGET_OS_OSX
+    if (!desc.vsync) return nullptr;
+#endif
+    const Format format = desc.format == Format::undefined ? device->own.format : desc.format;
+    if (!presentation_format_supported(format, desc.color_space))
+    {
+        report_error("unsupported swapchain color space", nil);
+        return nullptr;
+    }
+    @autoreleasepool
+    {
+        Swapchain* swapchain = new Swapchain{
+            .device = device,
+            .layer = [(CAMetalLayer*)desc.window retain],
+            .format = format,
+            .color_space = desc.color_space,
+            .display_sync = desc.vsync,
+        };
+        CAMetalLayer* layer = swapchain->layer;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.device = device->metal;
+        configure_presentation(layer, format, desc.color_space);
+        layer.maximumDrawableCount = device->own.layer.maximumDrawableCount;
+        [device->queues[0].queue addResidencySet:layer.residencySet];
+        layer.framebufferOnly = device->own.layer.framebufferOnly;
+#if TARGET_OS_OSX
+        layer.displaySyncEnabled = desc.vsync;
+#endif
+        [CATransaction commit];
+        ++device->extra_swapchain_count;
+        return swapchain;
+    }
+}
+
+void destroy_swapchain(Swapchain* swapchain) noexcept
+{
+    if (!swapchain) return;
+    @autoreleasepool
+    {
+        Device* device = swapchain->device;
+        assert(device && swapchain != &device->own && "destroy_swapchain takes a create_swapchain swapchain, never the device's own");
+        assert(!swapchain->drawable && !swapchain->acquired);
+        [device->queues[0].queue removeResidencySet:swapchain->layer.residencySet];
+        [swapchain->layer release];
+        delete swapchain;
+        --device->extra_swapchain_count;
     }
 }
 
@@ -1499,20 +1587,28 @@ void submit(Device* device, const SubmitDesc& desc, uint32 queue_index) noexcept
 
 SwapchainFrame acquire(CommandBuffer* commands) noexcept
 {
+    return acquire(commands, &commands->device->own);
+}
+
+SwapchainFrame acquire(CommandBuffer* commands, Swapchain* swapchain) noexcept
+{
     @autoreleasepool
     {
         Device* device = commands->device;
-        assert(commands->recording && !commands->render && commands->pool->kind == QueueKind::general && device->layer && !device->drawable);
-        const uint32x2 size = get_drawable_extent(device);
+        assert(commands->recording && !commands->render && commands->pool->kind == QueueKind::general && !commands->swapchain);
+        assert(swapchain && swapchain->device == device && swapchain->layer && !swapchain->drawable);
+        const uint32x2 size = get_swapchain_extent(swapchain);
         if (!size.x || !size.y) return {};
-        device->drawable = [[device->layer nextDrawable] retain];
-        device->display_link_drawable = false;
-        if (!device->drawable) return {};
-        device->acquired = commands;
+        swapchain->drawable = [[swapchain->layer nextDrawable] retain];
+        swapchain->display_link_drawable = false;
+        if (!swapchain->drawable) return {};
+        swapchain->acquired = commands;
         commands->acquired = true;
-        device->drawable_view = {.texture = device->drawable.texture};
-        return {.render_view = &device->drawable_view,
-                .extent = {.x = static_cast<uint32>(device->drawable.texture.width), .y = static_cast<uint32>(device->drawable.texture.height)}};
+        commands->swapchain = swapchain;
+        ++device->acquired_count;
+        swapchain->drawable_view = {.texture = swapchain->drawable.texture};
+        return {.render_view = &swapchain->drawable_view,
+                .extent = {.x = static_cast<uint32>(swapchain->drawable.texture.width), .y = static_cast<uint32>(swapchain->drawable.texture.height)}};
     }
 }
 
@@ -1521,14 +1617,18 @@ SwapchainFrame acquire_metal_drawable(CommandBuffer* commands, void* drawable) n
     @autoreleasepool
     {
         Device* device = commands->device;
-        assert(commands->recording && !commands->render && commands->pool->kind == QueueKind::general && device->layer && !device->drawable && drawable);
-        device->drawable = [(id<CAMetalDrawable>)drawable retain];
-        device->display_link_drawable = true;
-        device->acquired = commands;
+        Swapchain* swapchain = &device->own;
+        assert(commands->recording && !commands->render && commands->pool->kind == QueueKind::general && !commands->swapchain);
+        assert(swapchain->layer && !swapchain->drawable && drawable);
+        swapchain->drawable = [(id<CAMetalDrawable>)drawable retain];
+        swapchain->display_link_drawable = true;
+        swapchain->acquired = commands;
         commands->acquired = true;
-        device->drawable_view = {.texture = device->drawable.texture};
-        return {.render_view = &device->drawable_view,
-            .extent = {.x = static_cast<uint32>(device->drawable.texture.width), .y = static_cast<uint32>(device->drawable.texture.height)}};
+        commands->swapchain = swapchain;
+        ++device->acquired_count;
+        swapchain->drawable_view = {.texture = swapchain->drawable.texture};
+        return {.render_view = &swapchain->drawable_view,
+            .extent = {.x = static_cast<uint32>(swapchain->drawable.texture.width), .y = static_cast<uint32>(swapchain->drawable.texture.height)}};
     }
 }
 
@@ -1536,40 +1636,66 @@ void submit_and_present(Device* device, const SubmitDesc& desc) noexcept
 {
     @autoreleasepool
     {
-        assert(device->drawable && device->acquired);
-        bool found = false;
-        for (size_t i = 0; i < desc.commands.size; ++i) found |= desc.commands.data[i] == device->acquired;
-        assert(found);
-        [device->queues[0].queue waitForDrawable:device->drawable];
+        // Every swapchain acquired by a submitted buffer is presented after the submission.
+        constexpr uint32 max_presented = 16;
+        Swapchain* swapchains[max_presented];
+        uint32 count = 0;
+        for (size_t i = 0; i < desc.commands.size; ++i)
+        {
+            Swapchain* swapchain = desc.commands.data[i]->swapchain;
+            if (!swapchain) continue;
+            assert(swapchain->drawable && swapchain->acquired == desc.commands.data[i] && count < max_presented);
+            swapchains[count++] = swapchain;
+        }
+        assert(count != 0 && "presentation submission must include an acquired command buffer");
+        Queue& queue = device->queues[0];
+        for (uint32 i = 0; i < count; ++i) [queue.queue waitForDrawable:swapchains[i]->drawable];
         submit(device, desc, 0);
-        const bool timed = !device->display_link_drawable && device->display_sync && device->present_interval > 0.0;
         if (device->presentation_queue)
         {
             // Shared-event waits defer scheduling and therefore presentDrawable's registration until rendering completes.
-            [device->queues[0].queue signalEvent:device->presentation_ready value:device->queues[0].submitted_value];
+            [queue.queue signalEvent:device->presentation_ready value:queue.submitted_value];
             id<MTLCommandBuffer> presentation = [device->presentation_queue commandBuffer];
-            [presentation encodeWaitForEvent:device->presentation_ready value:device->queues[0].submitted_value];
-            if (timed) [presentation presentDrawable:device->drawable afterMinimumDuration:device->present_interval];
-            else [presentation presentDrawable:device->drawable];
+            [presentation encodeWaitForEvent:device->presentation_ready value:queue.submitted_value];
+            for (uint32 i = 0; i < count; ++i)
+            {
+                Swapchain* swapchain = swapchains[i];
+                if (!swapchain->display_link_drawable && swapchain->display_sync && device->present_interval > 0.0)
+                    [presentation presentDrawable:swapchain->drawable afterMinimumDuration:device->present_interval];
+                else
+                    [presentation presentDrawable:swapchain->drawable];
+            }
             // Steam can append drawable writes during commit. A following buffer signals completion after all hook-injected work.
             id<MTLCommandBuffer> completion = [device->presentation_queue commandBuffer];
-            [completion encodeSignalEvent:device->presentation_done value:device->queues[0].submitted_value];
-            [device->queues[0].queue waitForEvent:device->presentation_done value:device->queues[0].submitted_value];
-            [device->queues[0].queue signalDrawable:device->drawable];
+            [completion encodeSignalEvent:device->presentation_done value:queue.submitted_value];
+            [queue.queue waitForEvent:device->presentation_done value:queue.submitted_value];
+            for (uint32 i = 0; i < count; ++i) [queue.queue signalDrawable:swapchains[i]->drawable];
             [presentation commit];
             [completion commit];
         }
         else
         {
-            [device->queues[0].queue signalDrawable:device->drawable];
-            if (timed) [device->drawable presentAfterMinimumDuration:device->present_interval];
-            else [device->drawable present];
+            for (uint32 i = 0; i < count; ++i)
+            {
+                Swapchain* swapchain = swapchains[i];
+                [queue.queue signalDrawable:swapchain->drawable];
+                if (!swapchain->display_link_drawable && swapchain->display_sync && device->present_interval > 0.0)
+                    [swapchain->drawable presentAfterMinimumDuration:device->present_interval];
+                else
+                    [swapchain->drawable present];
+            }
         }
-        [device->drawable release];
-        device->acquired->acquired = false;
-        device->acquired = nullptr;
-        device->drawable = nil;
-        device->drawable_view = {};
+        for (uint32 i = 0; i < count; ++i)
+        {
+            Swapchain* swapchain = swapchains[i];
+            [swapchain->drawable release];
+            swapchain->acquired->acquired = false;
+            swapchain->acquired->swapchain = nullptr;
+            swapchain->acquired = nullptr;
+            swapchain->drawable = nil;
+            swapchain->drawable_view = {};
+            --device->acquired_count;
+        }
     }
 }
 

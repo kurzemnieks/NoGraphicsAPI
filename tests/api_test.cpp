@@ -545,7 +545,9 @@ static_assert(gpu::detail::is_same_v<decltype(&gpu::create_texture), CreateTextu
 static_assert(gpu::detail::is_same_v<decltype(&gpu::initialize_texture), InitializeTextureFunction>);
 static_assert(gpu::detail::is_same_v<decltype(&gpu::create_device), CreateDeviceFunction>);
 static_assert(gpu::detail::is_same_v<decltype(&gpu::get_drawable_extent), GetDrawableExtentFunction>);
-static_assert(gpu::detail::is_same_v<decltype(&gpu::acquire), AcquireFunction>);
+static_assert(gpu::detail::is_same_v<decltype(static_cast<AcquireFunction>(&gpu::acquire)), AcquireFunction>);
+using AcquireSwapchainFunction = gpu::SwapchainFrame (*)(gpu::CommandBuffer*, gpu::Swapchain*) noexcept;
+static_assert(gpu::detail::is_same_v<decltype(static_cast<AcquireSwapchainFunction>(&gpu::acquire)), AcquireSwapchainFunction>);
 static_assert(gpu::detail::is_same_v<decltype(&gpu::create_command_pool), CreateCommandPoolFunction>);
 static_assert(gpu::detail::is_same_v<decltype(&gpu::destroy_command_pool), CommandPoolFunction>);
 static_assert(gpu::detail::is_same_v<decltype(&gpu::reset_command_pool), CommandPoolFunction>);

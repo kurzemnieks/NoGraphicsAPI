@@ -52,6 +52,7 @@ constexpr uint32 max_queue_families = 64;
 constexpr uint32 queue_type_count = 3; // General, compute-only, copy-only.
 constexpr uint32 max_color_attachments = 8;
 constexpr uint32 max_swapchain_images = 8;
+constexpr uint32 max_present_contexts = 32; // Presentation contexts of every window together: images per window times DeviceDesc::max_windows.
 constexpr uint32 max_present_modes = 16;
 constexpr uint32 gpu_allocation_alignment = 16;
 constexpr uint32 max_surface_formats = 256; // Wayland exposes many format and color space pairs.
@@ -757,10 +758,13 @@ struct Device
     uint64 presentation_retirement_value = 0;
     uint64 completed_presentation_retirement = 0;
     detail::SwapchainDeleteQueue swapchain_delete_queue;
-    detail::PresentContext present_contexts[max_swapchain_images]{};
-    detail::RetiredSwapchain retired_swapchains[max_swapchain_images]{};
+    detail::PresentContext present_contexts[max_present_contexts]{};
+    detail::RetiredSwapchain retired_swapchains[max_present_contexts]{};
     Swapchain* swapchain = nullptr;
-    Swapchain* acquired_swapchain = nullptr;
+    uint32 acquired_swapchain_count = 0;
+    uint32 extra_swapchain_count = 0;
+    uint32 max_windows = 0;
+    uint32 swapchain_image_count = 0;
     uint32 present_context_count = 0;
     uint32 next_present_context = 0;
 
@@ -1118,7 +1122,8 @@ void destroy_owned_swapchain(Device& device) noexcept;
 
 Device::~Device()
 {
-    assert(!acquired_swapchain && "device destroyed while a swapchain image is acquired");
+    assert(!acquired_swapchain_count && "device destroyed while a swapchain image is acquired");
+    assert(!extra_swapchain_count && "destroy every create_swapchain swapchain before its device");
     if (device)
     {
         drain_contexts();
@@ -1429,6 +1434,8 @@ struct RenderView
 struct Swapchain
 {
     Device* state = nullptr;
+    VkSurfaceKHR surface = VK_NULL_HANDLE; // The device's own swapchain borrows Device::surface; create_swapchain's owns its surface.
+    bool owns_surface = false;
     VkSwapchainKHR handle = VK_NULL_HANDLE;
     VkImage images[max_swapchain_images]{};
     VkSemaphore rendered[max_swapchain_images]{};
@@ -1969,7 +1976,11 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
 
     Device* state = new Device;
     state->timestamp_query_count = desc.timestamp_query_count;
-    state->present_context_count = presentation ? desc.desired_swapchain_image_count : 0;
+    assert(desc.max_windows != 0 && desc.desired_swapchain_image_count * desc.max_windows <= max_present_contexts &&
+           "max_windows times desired_swapchain_image_count must fit max_present_contexts");
+    state->max_windows = presentation ? desc.max_windows : 0;
+    state->swapchain_image_count = desc.desired_swapchain_image_count;
+    state->present_context_count = presentation ? desc.desired_swapchain_image_count * desc.max_windows : 0;
     VkExtensionProperties instance_extensions[max_instance_extensions]{};
     uint32 instance_extension_count = 0;
     error = enumerate_instance_extensions({instance_extensions, max_instance_extensions}, instance_extension_count);
@@ -2398,6 +2409,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     {
         state->swapchain = new Swapchain;
         state->swapchain->state = state;
+        state->swapchain->surface = state->surface;
         state->swapchain->format = desc.swapchain_format;
         state->swapchain->present_mode = present_mode(*state, desc.vsync);
         state->swapchain->color_space = desc.swapchain_color_space == ColorSpace::extended_srgb_linear
@@ -2596,7 +2608,7 @@ void destroy_owned_swapchain(Device& device) noexcept
     if (!device.swapchain)
         return;
     Swapchain* swapchain = device.swapchain;
-    assert(!swapchain->acquired && device.acquired_swapchain != swapchain);
+    assert(!swapchain->acquired);
     retire_swapchain_handle(*swapchain);
     swapchain->state = nullptr;
     delete swapchain;
@@ -2640,7 +2652,7 @@ VkExtent2D drawable_extent([[maybe_unused]] const Device& device, const VkSurfac
 [[nodiscard]] bool swapchain_surface_configuration_changed(const Swapchain& swapchain) noexcept
 {
     VkSurfaceCapabilitiesKHR capabilities{};
-    const Error error = error_from_vk(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(swapchain.state->physical_device, swapchain.state->surface, &capabilities),
+    const Error error = error_from_vk(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(swapchain.state->physical_device, swapchain.surface, &capabilities),
         "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     require_error(error, "Display surface query");
 
@@ -2657,12 +2669,12 @@ VkExtent2D drawable_extent([[maybe_unused]] const Device& device, const VkSurfac
 Error recreate_swapchain(Swapchain& swapchain) noexcept
 {
     Device& device = *swapchain.state;
-    assert(!swapchain.acquired && !device.acquired_swapchain);
+    assert(!swapchain.acquired);
     if (swapchain.present_mode != VK_PRESENT_MODE_FIFO_KHR)
     {
         VkPresentModeKHR modes[max_present_modes]{};
         uint32 count = max_present_modes;
-        const Error error = error_from_vk(vkGetPhysicalDeviceSurfacePresentModesKHR(device.physical_device, device.surface, &count, modes),
+        const Error error = error_from_vk(vkGetPhysicalDeviceSurfacePresentModesKHR(device.physical_device, swapchain.surface, &count, modes),
             "vkGetPhysicalDeviceSurfacePresentModesKHR");
         if (error != Error::none) return error;
         bool supported = false;
@@ -2676,7 +2688,7 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
     const VkPhysicalDeviceSurfaceInfo2KHR surface_info{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
         .pNext = device.swapchain_maintenance ? &present_mode_info : nullptr,
-        .surface = device.surface,
+        .surface = swapchain.surface,
     };
     VkPresentTimingSurfaceCapabilitiesEXT timing_caps{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT};
     VkSurfaceCapabilities2KHR capabilities_info{
@@ -2699,13 +2711,13 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
 
     VkSurfaceFormatKHR formats[max_surface_formats]{};
     uint32 surface_format_count = 0;
-    error = error_from_vk(vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical_device, device.surface, &surface_format_count, nullptr),
+    error = error_from_vk(vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical_device, swapchain.surface, &surface_format_count, nullptr),
         "vkGetPhysicalDeviceSurfaceFormatsKHR");
     if (error != Error::none)
         return error;
     if (surface_format_count == 0 || surface_format_count > max_surface_formats)
         return Error::unsupported;
-    error = error_from_vk(vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical_device, device.surface, &surface_format_count, formats),
+    error = error_from_vk(vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical_device, swapchain.surface, &surface_format_count, formats),
         "vkGetPhysicalDeviceSurfaceFormatsKHR");
     if (error != Error::none)
         return error;
@@ -2733,7 +2745,7 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
         return Error::none;
     }
 
-    uint32 requested_image_count = device.present_context_count;
+    uint32 requested_image_count = device.swapchain_image_count;
     if (requested_image_count < capabilities.minImageCount) requested_image_count = capabilities.minImageCount;
     if (capabilities.maxImageCount != 0 && requested_image_count > capabilities.maxImageCount) requested_image_count = capabilities.maxImageCount;
     if (requested_image_count == 0 || requested_image_count > max_swapchain_images) return Error::unsupported;
@@ -2754,7 +2766,7 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .pNext = device.swapchain_maintenance ? &present_modes_info : nullptr,
         .flags = timing_caps.presentAtRelativeTimeSupported ? VkSwapchainCreateFlagsKHR(VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) : 0u,
-        .surface = device.surface,
+        .surface = swapchain.surface,
         .minImageCount = requested_image_count,
         .imageFormat = requested_format,
         .imageColorSpace = swapchain.color_space,
@@ -2879,7 +2891,7 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
 
 Error set_swapchain_format(Device* device, Format format, ColorSpace color_space) noexcept
 {
-    assert(device && !device->acquired_swapchain);
+    assert(device && !device->acquired_swapchain_count);
     if (!device->swapchain || (color_space != ColorSpace::srgb && !device->swapchain_color_space_enabled))
         return Error::unsupported;
 
@@ -2907,10 +2919,16 @@ Error set_swapchain_format(Device* device, Format format, ColorSpace color_space
 
 Error set_swapchain_vsync(Device* device, bool enabled) noexcept
 {
-    assert(device && !device->acquired_swapchain);
+    assert(device && !device->acquired_swapchain_count);
     if (!device->swapchain) return Error::unsupported;
-    Swapchain& swapchain = *device->swapchain;
-    const VkPresentModeKHR requested = present_mode(*device, enabled);
+    return set_swapchain_vsync(device->swapchain, enabled);
+}
+
+Error set_swapchain_vsync(Swapchain* swapchain_pointer, bool enabled) noexcept
+{
+    assert(swapchain_pointer && !swapchain_pointer->acquired);
+    Swapchain& swapchain = *swapchain_pointer;
+    const VkPresentModeKHR requested = present_mode(*swapchain.state, enabled);
     if (swapchain.present_mode == requested) return Error::none;
     const VkPresentModeKHR previous = swapchain.present_mode;
     swapchain.present_mode = requested;
@@ -2932,12 +2950,83 @@ bool set_present_interval(Device* device, uint64 nanoseconds) noexcept
 uint32x2 get_drawable_extent(Device* device) noexcept
 {
     assert(device && "get_drawable_extent called with a null device");
-    assert(!device->acquired_swapchain && "get_drawable_extent must be called outside presentation");
+    assert(!device->acquired_swapchain_count && "get_drawable_extent must be called outside presentation");
     if (!device->swapchain)
         return {};
+    return get_swapchain_extent(device->swapchain);
+}
 
+Swapchain* get_device_swapchain(Device* device) noexcept
+{
+    assert(device);
+    return device->swapchain;
+}
+
+Swapchain* create_swapchain(Device* device, const SwapchainDesc& desc) noexcept
+{
+    assert(device && desc.window && device->swapchain && "create_swapchain needs a device created with a window");
+    assert(device->extra_swapchain_count + 1 < device->max_windows && "DeviceDesc::max_windows is too small for another swapchain");
+#if defined(_WIN32)
+    const VkWin32SurfaceCreateInfoKHR surface_info{
+        .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+        .hinstance = GetModuleHandleW(nullptr),
+        .hwnd = static_cast<HWND>(desc.window),
+    };
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    if (error_from_vk(vkCreateWin32SurfaceKHR(device->instance, &surface_info, nullptr, &surface), "vkCreateWin32SurfaceKHR") != Error::none)
+        return nullptr;
+    VkBool32 supported = VK_FALSE;
+    if (error_from_vk(vkGetPhysicalDeviceSurfaceSupportKHR(device->physical_device, device->queues[0].family_index, surface, &supported),
+            "vkGetPhysicalDeviceSurfaceSupportKHR") != Error::none || !supported)
+    {
+        if (error_callback && !supported) error_callback("The window cannot be presented from the device's first queue.", false);
+        vkDestroySurfaceKHR(device->instance, surface, nullptr);
+        return nullptr;
+    }
+    const Swapchain& own = *device->swapchain;
+    Swapchain* swapchain = new Swapchain;
+    swapchain->state = device;
+    swapchain->surface = surface;
+    swapchain->owns_surface = true;
+    swapchain->format = desc.format == Format::undefined ? own.format : desc.format;
+    swapchain->present_mode = present_mode(*device, desc.vsync);
+    swapchain->color_space = desc.color_space == ColorSpace::extended_srgb_linear ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    if (recreate_swapchain(*swapchain) != Error::none)
+    {
+        retire_swapchain_handle(*swapchain);
+        device->drain_contexts();
+        vkDestroySurfaceKHR(device->instance, surface, nullptr);
+        delete swapchain;
+        return nullptr;
+    }
+    ++device->extra_swapchain_count;
+    return swapchain;
+#else
+    return nullptr;
+#endif
+}
+
+void destroy_swapchain(Swapchain* swapchain) noexcept
+{
+    if (!swapchain) return;
+    Device* device = swapchain->state;
+    assert(device && swapchain->owns_surface && "destroy_swapchain takes a create_swapchain swapchain, never the device's own");
+    assert(!swapchain->acquired);
+    retire_swapchain_handle(*swapchain);
+    // The surface may go only once no presentation of this swapchain is pending or queued for deletion.
+    device->drain_contexts();
+    vkDestroySurfaceKHR(device->instance, swapchain->surface, nullptr);
+    swapchain->state = nullptr;
+    delete swapchain;
+    --device->extra_swapchain_count;
+}
+
+uint32x2 get_swapchain_extent(Swapchain* swapchain_pointer) noexcept
+{
+    assert(swapchain_pointer && !swapchain_pointer->acquired);
+    Device* device = swapchain_pointer->state;
     VkSurfaceCapabilitiesKHR capabilities{};
-    const Error error = error_from_vk(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device->physical_device, device->surface, &capabilities),
+    const Error error = error_from_vk(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device->physical_device, swapchain_pointer->surface, &capabilities),
         "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     if (error != Error::none) return {};
     const VkExtent2D extent = drawable_extent(*device, capabilities);
@@ -2947,7 +3036,7 @@ uint32x2 get_drawable_extent(Device* device) noexcept
         return {};
     }
 
-    Swapchain& swapchain = *device->swapchain;
+    Swapchain& swapchain = *swapchain_pointer;
     if (swapchain.handle && (swapchain.width != extent.width || swapchain.height != extent.height))
     {
         swapchain.recreate_required = true;
@@ -2960,16 +3049,21 @@ uint32x2 get_drawable_extent(Device* device) noexcept
 
 SwapchainFrame acquire(CommandBuffer* commands) noexcept
 {
+    assert(commands && commands->state && commands->state->swapchain);
+    return acquire(commands, commands->state->swapchain);
+}
+
+SwapchainFrame acquire(CommandBuffer* commands, Swapchain* swapchain) noexcept
+{
     assert(commands && commands->state && !commands->swapchain);
     Device* device = commands->state;
-    assert(device->swapchain && !device->swapchain->acquired && !device->acquired_swapchain);
+    assert(swapchain && swapchain->state == device && !swapchain->acquired);
     device->poll_presentation_retirement();
 
-    Swapchain* swapchain = device->swapchain;
     detail::PresentContext* present_context = nullptr;
 #if defined(__linux__)
-    // Neither compositor has to invalidate the old swapchain on resize.
-    if (device->window->extent.x != device->requested_extent.x || device->window->extent.y != device->requested_extent.y)
+    // Neither compositor has to invalidate the old swapchain on resize. Linux has only the device's own window.
+    if (swapchain == device->swapchain && device->window->extent.x != device->requested_extent.x || device->window->extent.y != device->requested_extent.y)
         swapchain->recreate_required = true;
 #endif
 
@@ -2986,7 +3080,9 @@ SwapchainFrame acquire(CommandBuffer* commands) noexcept
 
         if (!present_context)
         {
+            // Each acquire takes the next context, so the windows of one frame never share one.
             present_context = &device->present_contexts[device->next_present_context];
+            device->next_present_context = (device->next_present_context + 1) % device->present_context_count;
             device->wait_present_context(*present_context);
             assert(!present_context->present_pending && !present_context->swapchain);
         }
@@ -3012,7 +3108,7 @@ SwapchainFrame acquire(CommandBuffer* commands) noexcept
         swapchain->present_context = present_context;
         swapchain->acquired = true;
         swapchain->recreate_required = result == VK_SUBOPTIMAL_KHR && swapchain_surface_configuration_changed(*swapchain);
-        device->acquired_swapchain = swapchain;
+        ++device->acquired_swapchain_count;
         const VkImageMemoryBarrier2 barrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
             // Chain the layout transition after the color-output acquisition wait.
@@ -3998,8 +4094,8 @@ void end_commands(CommandBuffer* commands) noexcept
 namespace
 {
 
-void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index, VkSemaphore wait_semaphore, VkSemaphore signal_semaphore,
-                     VkFence fence = VK_NULL_HANDLE) noexcept
+void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index, Span<const VkSemaphore> wait_semaphores,
+                     Span<const VkSemaphore> signal_semaphores, VkFence fence = VK_NULL_HANDLE) noexcept
 {
     detail::Queue* queue = &device->queues[queue_index];
     TimelineSemaphore* completion = desc.completion.semaphore;
@@ -4042,7 +4138,7 @@ void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index,
             };
         }
     }
-    const size_t wait_count = desc.waits.size + (wait_semaphore ? 1 : 0);
+    const size_t wait_count = desc.waits.size + wait_semaphores.size;
     if (wait_count > queue->wait_submit_capacity)
     {
         queue->wait_submit_capacity = queue->wait_submit_capacity == 0 ? 4 : queue->wait_submit_capacity * 2;
@@ -4061,15 +4157,16 @@ void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index,
             .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         };
     }
-    if (wait_semaphore)
+    for (size_t index = 0; index < wait_semaphores.size; ++index)
     {
-        queue->wait_submit_infos[desc.waits.size] = {
+        queue->wait_submit_infos[desc.waits.size + index] = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = wait_semaphore,
+            .semaphore = wait_semaphores.data[index],
             .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         };
     }
-    VkSemaphoreSubmitInfo signal_infos[3]{
+    assert(signal_semaphores.size <= max_present_contexts);
+    VkSemaphoreSubmitInfo signal_infos[2 + max_present_contexts]{
         {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = completion->semaphore,
@@ -4078,13 +4175,16 @@ void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index,
         },
     };
     uint32 signal_count = 1;
-    if (signal_semaphore)
+    for (size_t index = 0; index < signal_semaphores.size; ++index)
     {
         signal_infos[signal_count++] = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = signal_semaphore,
+            .semaphore = signal_semaphores.data[index],
             .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         };
+    }
+    if (signal_semaphores.size != 0)
+    {
         signal_infos[signal_count++] = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = device->presentation_retirement,
@@ -4115,72 +4215,103 @@ void submit(Device* device, const SubmitDesc& desc, uint32 queue_index) noexcept
     for (size_t index = 0; index < desc.commands.size; ++index)
         assert(desc.commands.data[index] && !desc.commands.data[index]->swapchain && "swapchain commands require submit_and_present");
 #endif
-    submit_commands(device, desc, queue_index, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    submit_commands(device, desc, queue_index, {}, {});
 }
 
 void submit_and_present(Device* device, const SubmitDesc& desc) noexcept
 {
     assert(device);
     assert(desc.commands.data || desc.commands.size == 0);
-    Swapchain* swapchain = device->swapchain;
-    assert(swapchain && swapchain->acquired && swapchain->transition_commands && swapchain->present_context);
-#if !defined(NDEBUG)
-    bool contains_swapchain = false;
+    // Every swapchain acquired by a submitted buffer is presented, all in one vkQueuePresentKHR.
+    Swapchain* swapchains[max_present_contexts];
+    VkSemaphore acquired[max_present_contexts];
+    VkSemaphore rendered[max_present_contexts];
+    VkFence fences[max_present_contexts];
+    VkSwapchainKHR handles[max_present_contexts];
+    uint32 image_indices[max_present_contexts];
+    VkResult results[max_present_contexts];
+    VkPresentTimingInfoEXT timings[max_present_contexts];
+    bool timed = device->present_interval_ns != 0;
+    uint32 count = 0;
     for (size_t index = 0; index < desc.commands.size; ++index)
     {
-        assert(desc.commands.data[index] && (!desc.commands.data[index]->swapchain || desc.commands.data[index] == swapchain->transition_commands));
-        if (desc.commands.data[index] == swapchain->transition_commands) contains_swapchain = true;
+        CommandBuffer* commands = desc.commands.data[index];
+        assert(commands);
+        Swapchain* swapchain = commands->swapchain;
+        if (!swapchain)
+            continue;
+        assert(swapchain->acquired && swapchain->transition_commands == commands && swapchain->present_context && count < max_present_contexts);
+        detail::PresentContext& present_context = *swapchain->present_context;
+        assert(!present_context.present_pending && !present_context.swapchain);
+        swapchains[count] = swapchain;
+        acquired[count] = present_context.acquired;
+        rendered[count] = device->swapchain_maintenance ? present_context.rendered : swapchain->rendered[swapchain->image_index];
+        fences[count] = present_context.presented;
+        handles[count] = swapchain->handle;
+        image_indices[count] = swapchain->image_index;
+        results[count] = VK_SUCCESS;
+        timed = timed && swapchain->relative_present;
+        timings[count] = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
+            .flags = VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT | VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT,
+            .targetTime = device->present_interval_ns, .timeDomainId = swapchain->time_domain_id,
+            .targetTimeDomainPresentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT};
+        ++count;
     }
-    assert(contains_swapchain && "presentation submission must include the acquired command buffer");
-#endif
-    detail::PresentContext& present_context = *swapchain->present_context;
-    assert(!present_context.present_pending && !present_context.swapchain);
-    assert_vk(vkResetFences(device->device, 1, &present_context.presented));
-    const VkSemaphore rendered = device->swapchain_maintenance ? present_context.rendered : swapchain->rendered[swapchain->image_index];
-    submit_commands(device, desc, 0, present_context.acquired, rendered, device->swapchain_maintenance ? VK_NULL_HANDLE : present_context.presented);
-    swapchain->transition_commands->swapchain = nullptr;
-    swapchain->transition_commands = nullptr;
-    swapchain->initialized[swapchain->image_index] = true;
+    assert(count != 0 && "presentation submission must include an acquired command buffer");
+    assert_vk(vkResetFences(device->device, count, fences));
+    submit_commands(device, desc, 0, {acquired, count}, {rendered, count}, device->swapchain_maintenance ? VK_NULL_HANDLE : fences[0]);
+    // Core WSI has no present fence: a fence of an empty submission stands in for each further window, as the submission's own does for the first.
+    for (uint32 index = 1; !device->swapchain_maintenance && index < count; ++index)
+        assert_vk(vkQueueSubmit2(device->queues[0].queue, 0, nullptr, fences[index]));
+    for (uint32 index = 0; index < count; ++index)
+    {
+        Swapchain* swapchain = swapchains[index];
+        swapchain->transition_commands->swapchain = nullptr;
+        swapchain->transition_commands = nullptr;
+        swapchain->initialized[swapchain->image_index] = true;
+    }
 
     const VkSwapchainPresentFenceInfoKHR fence_info{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR,
-        .swapchainCount = 1,
-        .pFences = &present_context.presented,
+        .swapchainCount = count,
+        .pFences = fences,
     };
-    const VkPresentTimingInfoEXT timing{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
-        .flags = VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT | VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT,
-        .targetTime = device->present_interval_ns, .timeDomainId = swapchain->time_domain_id,
-        .targetTimeDomainPresentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT};
-    const VkPresentTimingsInfoEXT timings{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
-        .pNext = device->swapchain_maintenance ? &fence_info : nullptr, .swapchainCount = 1, .pTimingInfos = &timing};
+    const VkPresentTimingsInfoEXT timings_info{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
+        .pNext = device->swapchain_maintenance ? &fence_info : nullptr, .swapchainCount = count, .pTimingInfos = timings};
     const VkPresentInfoKHR present_info{
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .pNext = swapchain->relative_present && device->present_interval_ns ? &timings : timings.pNext,
-        .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &rendered,
-        .swapchainCount = 1,
-        .pSwapchains = &swapchain->handle,
-        .pImageIndices = &swapchain->image_index,
+        .pNext = timed ? &timings_info : timings_info.pNext,
+        .waitSemaphoreCount = count,
+        .pWaitSemaphores = rendered,
+        .swapchainCount = count,
+        .pSwapchains = handles,
+        .pImageIndices = image_indices,
+        .pResults = results,
     };
     const VkResult result = vkQueuePresentKHR(device->queues[0].queue, &present_info);
-    present_context.present_pending = true;
-    present_context.swapchain = swapchain->handle;
-    swapchain->present_context = nullptr;
-    swapchain->acquired = false;
-    device->acquired_swapchain = nullptr;
-    device->next_present_context = (device->next_present_context + 1) % device->present_context_count;
-    if (result == VK_ERROR_OUT_OF_DATE_KHR)
-        swapchain->recreate_required = true;
-    else if (result == VK_SUBOPTIMAL_KHR)
-        swapchain->recreate_required = swapchain->recreate_required || swapchain_surface_configuration_changed(*swapchain);
-    else if (result != VK_SUCCESS)
-        abort_vk_failure(result, "vkQueuePresentKHR");
+    for (uint32 index = 0; index < count; ++index)
+    {
+        Swapchain* swapchain = swapchains[index];
+        detail::PresentContext& present_context = *swapchain->present_context;
+        present_context.present_pending = true;
+        present_context.swapchain = swapchain->handle;
+        swapchain->present_context = nullptr;
+        swapchain->acquired = false;
+        --device->acquired_swapchain_count;
+        const VkResult swapchain_result = count == 1 ? result : results[index];
+        if (swapchain_result == VK_ERROR_OUT_OF_DATE_KHR)
+            swapchain->recreate_required = true;
+        else if (swapchain_result == VK_SUBOPTIMAL_KHR)
+            swapchain->recreate_required = swapchain->recreate_required || swapchain_surface_configuration_changed(*swapchain);
+        else if (swapchain_result != VK_SUCCESS)
+            abort_vk_failure(swapchain_result, "vkQueuePresentKHR");
+    }
 }
 
 void wait_idle(Device* device) noexcept
 {
     assert(device && "wait_idle called with a null device");
-    assert(!device->acquired_swapchain && "wait_idle is not allowed while a swapchain image is acquired");
+    assert(!device->acquired_swapchain_count && "wait_idle is not allowed while a swapchain image is acquired");
     assert_vk(vkDeviceWaitIdle(device->device));
     device->drain_contexts();
     device->next_present_context = 0;

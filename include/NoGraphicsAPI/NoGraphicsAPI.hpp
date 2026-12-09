@@ -24,6 +24,7 @@ struct Texture;
 struct RenderView;
 struct PSO;
 struct CommandBuffer;
+struct Swapchain;
 struct TimelineSemaphore;
 struct GpuHeapOwner;
 struct TextureHeapOwner;
@@ -504,6 +505,7 @@ struct DeviceDesc
     ColorSpace swapchain_color_space = ColorSpace::srgb;
     bool vsync = true; // Vulkan FIFO when on, mailbox on Wayland or immediate elsewhere when off. iOS requires on.
     uint32 desired_swapchain_image_count = 2; // Vulkan: 1..8 presentation contexts. Metal clamps to 2..3 drawables.
+    uint32 max_windows = 1; // Windows that may present at once: the device's own plus create_swapchain's. Vulkan sizes its presentation contexts by it.
     bool steam_overlay_compatibility = false; // macOS only: allow drawable texture views and use classic Metal presentation.
     // Counts are capped to each family's capacity. A nonzero request requires that kind of queue to be available.
     uint32 desired_queue_count = 1; // General graphics + compute queues; must be nonzero.
@@ -516,6 +518,15 @@ struct DeviceInit
 {
     Device* device = nullptr;
     Error error = Error::none;
+};
+
+// An extra window's swapchain (create_swapchain). The device's own window keeps working through DeviceDesc::window.
+struct SwapchainDesc
+{
+    void* window = nullptr; // HWND on Windows; CAMetalLayer* on macOS/iOS. Must outlive the swapchain.
+    Format format = Format::undefined; // Undefined: the device's own swapchain format.
+    ColorSpace color_space = ColorSpace::srgb;
+    bool vsync = true;
 };
 
 struct SwapchainFrame
@@ -742,6 +753,14 @@ void destroy_device(Device* device) noexcept;
 [[nodiscard]] const DeviceCaps& get_device_caps(const Device* device) noexcept;
 [[nodiscard]] bool supports_texture_format(const Device* device, Format format, TextureUsage usage) noexcept;
 [[nodiscard]] uint32x2 get_drawable_extent(Device* device) noexcept;
+// Extra windows. The device must have been created with a window, and with DeviceDesc::max_windows above the number of extra swapchains.
+// Create, destroy and present on the window's message-pump thread. Destroy after wait_idle, outside an acquired frame, and before the device.
+[[nodiscard]] Swapchain* create_swapchain(Device* device, const SwapchainDesc& desc) noexcept;
+void destroy_swapchain(Swapchain* swapchain) noexcept;
+// The swapchain of DeviceDesc::window; null for a headless device.
+[[nodiscard]] Swapchain* get_device_swapchain(Device* device) noexcept;
+[[nodiscard]] uint32x2 get_swapchain_extent(Swapchain* swapchain) noexcept;
+[[nodiscard]] Error set_swapchain_vsync(Swapchain* swapchain, bool enabled) noexcept;
 // Call after wait_idle, outside an acquired frame. Unsupported pairs leave the current mode unchanged.
 // A zero-size drawable defers swapchain recreation until acquire sees a nonzero extent.
 [[nodiscard]] Error set_swapchain_format(Device* device, Format format, ColorSpace color_space) noexcept;
@@ -763,6 +782,9 @@ void wait_idle(Device* device) noexcept;
 // submit_and_present prepares the image for presentation after all submitted buffers.
 // Empty while the drawable extent is zero. A nonempty acquire must be submitted with submit_and_present on queue zero.
 [[nodiscard]] SwapchainFrame acquire(CommandBuffer* commands) noexcept;
+// Acquires an image of `swapchain`. A command buffer acquires at most one swapchain; record each window in its own buffer.
+// submit_and_present presents every swapchain acquired by the buffers it submits, in one presentation.
+[[nodiscard]] SwapchainFrame acquire(CommandBuffer* commands, Swapchain* swapchain) noexcept;
 #if defined(__APPLE__)
 // Borrow a CAMetalDisplayLink drawable from this device's layer. Retained until submission; uses ordinary presentation, ignoring the present interval.
 [[nodiscard]] SwapchainFrame acquire_metal_drawable(CommandBuffer* commands, void* drawable) noexcept;

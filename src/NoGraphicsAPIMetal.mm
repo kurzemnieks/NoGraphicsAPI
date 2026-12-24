@@ -324,7 +324,6 @@ struct Swapchain
     Format format = Format::bgra8_unorm;
     ColorSpace color_space = ColorSpace::srgb;
     bool display_sync = true;
-    bool display_link_drawable = false;
     id<CAMetalDrawable> drawable = nil;
     CommandBuffer* acquired = nullptr;
     RenderView drawable_view = {};
@@ -968,15 +967,6 @@ uint64 timeline_completed_value(const TimelineSemaphore* semaphore) noexcept
     }
 }
 
-void signal_timeline(TimelinePoint point) noexcept
-{
-    @autoreleasepool
-    {
-        assert(point.semaphore);
-        point.semaphore->event.signaledValue = point.value;
-    }
-}
-
 void wait_timeline(TimelinePoint point) noexcept
 {
     @autoreleasepool
@@ -1600,7 +1590,6 @@ SwapchainFrame acquire(CommandBuffer* commands, Swapchain* swapchain) noexcept
         const uint32x2 size = get_swapchain_extent(swapchain);
         if (!size.x || !size.y) return {};
         swapchain->drawable = [[swapchain->layer nextDrawable] retain];
-        swapchain->display_link_drawable = false;
         if (!swapchain->drawable) return {};
         swapchain->acquired = commands;
         commands->acquired = true;
@@ -1609,26 +1598,6 @@ SwapchainFrame acquire(CommandBuffer* commands, Swapchain* swapchain) noexcept
         swapchain->drawable_view = {.texture = swapchain->drawable.texture};
         return {.render_view = &swapchain->drawable_view,
                 .extent = {.x = static_cast<uint32>(swapchain->drawable.texture.width), .y = static_cast<uint32>(swapchain->drawable.texture.height)}};
-    }
-}
-
-SwapchainFrame acquire_metal_drawable(CommandBuffer* commands, void* drawable) noexcept
-{
-    @autoreleasepool
-    {
-        Device* device = commands->device;
-        Swapchain* swapchain = &device->own;
-        assert(commands->recording && !commands->render && commands->pool->kind == QueueKind::general && !commands->swapchain);
-        assert(swapchain->layer && !swapchain->drawable && drawable);
-        swapchain->drawable = [(id<CAMetalDrawable>)drawable retain];
-        swapchain->display_link_drawable = true;
-        swapchain->acquired = commands;
-        commands->acquired = true;
-        commands->swapchain = swapchain;
-        ++device->acquired_count;
-        swapchain->drawable_view = {.texture = swapchain->drawable.texture};
-        return {.render_view = &swapchain->drawable_view,
-            .extent = {.x = static_cast<uint32>(swapchain->drawable.texture.width), .y = static_cast<uint32>(swapchain->drawable.texture.height)}};
     }
 }
 
@@ -1660,7 +1629,7 @@ void submit_and_present(Device* device, const SubmitDesc& desc) noexcept
             for (uint32 i = 0; i < count; ++i)
             {
                 Swapchain* swapchain = swapchains[i];
-                if (!swapchain->display_link_drawable && swapchain->display_sync && device->present_interval > 0.0)
+                if (swapchain->display_sync && device->present_interval > 0.0)
                     [presentation presentDrawable:swapchain->drawable afterMinimumDuration:device->present_interval];
                 else
                     [presentation presentDrawable:swapchain->drawable];
@@ -1679,7 +1648,7 @@ void submit_and_present(Device* device, const SubmitDesc& desc) noexcept
             {
                 Swapchain* swapchain = swapchains[i];
                 [queue.queue signalDrawable:swapchain->drawable];
-                if (!swapchain->display_link_drawable && swapchain->display_sync && device->present_interval > 0.0)
+                if (swapchain->display_sync && device->present_interval > 0.0)
                     [swapchain->drawable presentAfterMinimumDuration:device->present_interval];
                 else
                     [swapchain->drawable present];

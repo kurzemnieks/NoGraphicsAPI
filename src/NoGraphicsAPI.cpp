@@ -678,6 +678,9 @@ struct TimelineSemaphore
 {
     Device* state = nullptr;
     VkSemaphore semaphore = VK_NULL_HANDLE;
+    // Submissions the driver refused; an empty one signaled their values.
+    uint64 refused[16]{};
+    uint32 refused_count = 0;
 };
 
 struct CommandBuffer
@@ -768,6 +771,7 @@ struct Device
     PFN_vkGetSwapchainTimeDomainPropertiesEXT get_time_domains = nullptr;
     uint64 present_interval_ns = 0;
     uint64 max_timeline_value_difference = 0;
+    uint32 lost = 0; // atomic
     uint64 texture_heap_alignment = 16;
     uint32 texture_memory_type = VK_MAX_MEMORY_TYPES;
     detail::DeviceFunctions fn;
@@ -1178,11 +1182,35 @@ Device::~Device()
 namespace
 {
 
+bool device_is_lost(const Device* device) noexcept
+{
+#if defined(_MSC_VER)
+    return _InterlockedOr(reinterpret_cast<volatile long*>(const_cast<uint32*>(&device->lost)), 0) != 0;
+#else
+    return __atomic_load_n(&device->lost, __ATOMIC_ACQUIRE) != 0;
+#endif
+}
+
+// A lost device is remembered for submission_status; other failures are not expected here.
+void check_execution(Device* device, VkResult result) noexcept
+{
+    if (result != VK_ERROR_DEVICE_LOST)
+    {
+        assert_vk(result);
+        return;
+    }
+#if defined(_MSC_VER)
+    _InterlockedExchange(reinterpret_cast<volatile long*>(&device->lost), 1);
+#else
+    __atomic_store_n(&device->lost, 1u, __ATOMIC_RELEASE);
+#endif
+}
+
 uint64 query_timeline_value(const TimelineSemaphore& semaphore) noexcept
 {
     uint64 value = 0;
-    assert_vk(vkGetSemaphoreCounterValue(semaphore.state->device, semaphore.semaphore, &value));
-    return value;
+    check_execution(semaphore.state, vkGetSemaphoreCounterValue(semaphore.state->device, semaphore.semaphore, &value));
+    return device_is_lost(semaphore.state) ? ~uint64{0} : value; // Nothing executes any more.
 }
 
 } // namespace
@@ -1192,7 +1220,8 @@ void Device::poll_presentation_retirement() noexcept
     if (!presentation_retirement || completed_presentation_retirement == presentation_retirement_value)
         return;
     uint64 completed = 0;
-    assert_vk(vkGetSemaphoreCounterValue(device, presentation_retirement, &completed));
+    check_execution(this, vkGetSemaphoreCounterValue(device, presentation_retirement, &completed));
+    if (device_is_lost(this)) return;
     assert(completed >= completed_presentation_retirement && completed <= presentation_retirement_value);
     if (completed == completed_presentation_retirement)
         return;
@@ -1214,7 +1243,7 @@ void Device::wait_presentation_retirement(uint64 value) noexcept
         .pSemaphores = &presentation_retirement,
         .pValues = &value,
     };
-    assert_vk(vkWaitSemaphores(device, &wait_info, ~uint64{0}));
+    check_execution(this, vkWaitSemaphores(device, &wait_info, ~uint64{0}));
     completed_presentation_retirement = value;
     swapchain_delete_queue.collect(device, completed_presentation_retirement);
 }
@@ -1288,7 +1317,7 @@ void Device::wait_present_context(detail::PresentContext& context) noexcept
 {
     if (!context.present_pending)
         return;
-    assert_vk(vkWaitForFences(device, 1, &context.presented, VK_TRUE, ~uint64{0}));
+    check_execution(this, vkWaitForFences(device, 1, &context.presented, VK_TRUE, ~uint64{0}));
     context.present_pending = false;
     finish_present_context(context);
 }
@@ -1303,7 +1332,7 @@ void Device::poll_present_contexts() noexcept
         const VkResult result = vkGetFenceStatus(device, context.presented);
         if (result == VK_NOT_READY)
             continue;
-        assert_vk(result);
+        check_execution(this, result);
         context.present_pending = false;
         finish_present_context(context);
     }
@@ -2506,10 +2535,30 @@ void wait_timeline(TimelinePoint point) noexcept
         .pSemaphores = &handle,
         .pValues = &point.value,
     };
-    assert_vk(vkWaitSemaphores(
+    check_execution(semaphore->state, vkWaitSemaphores(
         semaphore->state->device,
         &wait_info,
         ~uint64{0}));
+}
+
+SubmissionStatus submission_status(TimelinePoint completion, const char** message) noexcept
+{
+    const TimelineSemaphore* semaphore = completion.semaphore;
+    assert(semaphore && semaphore->state);
+    const uint64 completed = query_timeline_value(*semaphore);
+    if (device_is_lost(semaphore->state))
+    {
+        if (message) *message = "graphics device lost (VK_ERROR_DEVICE_LOST)";
+        return SubmissionStatus::device_lost;
+    }
+    if (completed < completion.value) return SubmissionStatus::pending;
+    for (const uint64 value : semaphore->refused)
+    {
+        if (!value || value != completion.value) continue;
+        if (message) *message = "the driver refused the submission (out of memory)";
+        return SubmissionStatus::failed;
+    }
+    return SubmissionStatus::completed;
 }
 
 void write_timestamp(CommandBuffer* commands, uint64* cpu_destination, Stage stage) noexcept
@@ -4214,7 +4263,7 @@ void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index,
             .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         };
     }
-    const VkSubmitInfo2 submit_info{
+    VkSubmitInfo2 submit_info{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .waitSemaphoreInfoCount = static_cast<uint32>(wait_count),
         .pWaitSemaphoreInfos = queue->wait_submit_infos,
@@ -4223,7 +4272,16 @@ void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index,
         .signalSemaphoreInfoCount = signal_count,
         .pSignalSemaphoreInfos = signal_infos,
     };
-    assert_vk(vkQueueSubmit2(queue->queue, 1, &submit_info, fence));
+    VkResult result = vkQueueSubmit2(queue->queue, 1, &submit_info, fence);
+    if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+    {
+        // Waiters depend on the signals: send them without the commands.
+        completion->refused[completion->refused_count++ % 16] = desc.completion.value;
+        submit_info.commandBufferInfoCount = 0;
+        submit_info.pCommandBufferInfos = nullptr;
+        result = vkQueueSubmit2(queue->queue, 1, &submit_info, fence);
+    }
+    check_execution(device, result);
     for (size_t index = 0; index < desc.commands.size; ++index) desc.commands.data[index]->submitted = true;
 }
 
@@ -4334,7 +4392,7 @@ void wait_idle(Device* device) noexcept
 {
     assert(device && "wait_idle called with a null device");
     assert(!device->acquired_swapchain_count && "wait_idle is not allowed while a swapchain image is acquired");
-    assert_vk(vkDeviceWaitIdle(device->device));
+    check_execution(device, vkDeviceWaitIdle(device->device));
     device->drain_contexts();
     device->next_present_context = 0;
 }

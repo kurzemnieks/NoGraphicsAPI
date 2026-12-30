@@ -75,6 +75,8 @@ Applications record through externally synchronized command pools and submit ord
 selected queues. General, compute and copy queue families are supported. Completion timeline points
 control command-pool reset and reuse of upload ranges, descriptors, indirect arguments and texture
 placements. Resource destruction is immediate; deferred deletion is an optional utility policy.
+`submission_status()` says how a submission ended: a completion value is signaled for a failed one too, such as a Metal commit that ran out
+of memory, and its results are then undefined.
 
 Index data, indirect arguments and copies use GPU ranges. Vulkan device-address commands consume
 them directly when available; otherwise Vulkan resolves backing buffers and offsets. Metal 4 draws and

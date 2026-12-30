@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if defined(NDEBUG)
 #undef assert
@@ -205,10 +206,23 @@ struct SamplerDescriptorHeap
     uint32 capacity = 0;
 };
 
+constexpr uint32 submission_history = 256;
+
+struct SubmissionResult
+{
+    uint64 value = 0;
+    uint32 status = static_cast<uint32>(SubmissionStatus::completed);
+};
+
 struct TimelineSemaphore
 {
     Device* device = nullptr;
     id<MTLSharedEvent> event = nil;
+    // Written by submit and by the commit feedback, which Metal delivers after the event is signaled.
+    SubmissionResult results[submission_history] = {};
+    uint32 result_count = 0;
+    uint32 error_written = 0;
+    char error[256] = {};
 };
 
 struct PSO
@@ -949,11 +963,45 @@ TimelineSemaphore* create_timeline_semaphore(Device* device, uint64 initial_valu
     }
 }
 
+static void wait_submission_result(const SubmissionResult& result) noexcept
+{
+    while (__atomic_load_n(&result.status, __ATOMIC_ACQUIRE) == static_cast<uint32>(SubmissionStatus::pending)) usleep(50);
+}
+
+static void store_submission_result(TimelineSemaphore* semaphore, SubmissionResult* result, NSError* error) noexcept
+{
+    SubmissionStatus status = SubmissionStatus::completed;
+    if (error)
+    {
+        if (!__atomic_exchange_n(&semaphore->error_written, 1u, __ATOMIC_RELAXED))
+            snprintf(semaphore->error, sizeof(semaphore->error), "%s (Metal error %ld)", error.localizedDescription.UTF8String, static_cast<long>(error.code));
+        status = [error.domain isEqualToString:MTL4CommandQueueErrorDomain] && error.code == MTL4CommandQueueErrorAccessRevoked ?
+            SubmissionStatus::device_lost : SubmissionStatus::failed;
+    }
+    __atomic_store_n(&result->status, static_cast<uint32>(status), __ATOMIC_RELEASE);
+}
+
+SubmissionStatus submission_status(TimelinePoint completion, const char** message) noexcept
+{
+    TimelineSemaphore* semaphore = completion.semaphore;
+    assert(semaphore);
+    if (timeline_completed_value(semaphore) < completion.value) return SubmissionStatus::pending;
+    for (const SubmissionResult& result : semaphore->results)
+    {
+        if (__atomic_load_n(&result.value, __ATOMIC_ACQUIRE) != completion.value) continue;
+        const SubmissionStatus status = static_cast<SubmissionStatus>(__atomic_load_n(&result.status, __ATOMIC_ACQUIRE));
+        if (message && status != SubmissionStatus::pending && status != SubmissionStatus::completed) *message = semaphore->error;
+        return status;
+    }
+    return SubmissionStatus::completed;
+}
+
 void destroy_timeline_semaphore(TimelineSemaphore* semaphore) noexcept
 {
     @autoreleasepool
     {
         if (!semaphore) return;
+        for (const SubmissionResult& result : semaphore->results) wait_submission_result(result);
         [semaphore->event release];
         delete semaphore;
     }
@@ -1568,7 +1616,18 @@ void submit(Device* device, const SubmitDesc& desc, uint32 queue_index) noexcept
         }
         // MetalTools enumerates residency on the CPU during commit without synchronizing concurrent updates.
         if (device->shader_validation) os_unfair_lock_lock(&device->residency_lock);
-        if (count) [queue.queue commit:queue.submission count:count];
+        if (count)
+        {
+            TimelineSemaphore* semaphore = desc.completion.semaphore;
+            SubmissionResult* result = &semaphore->results[__atomic_fetch_add(&semaphore->result_count, 1u, __ATOMIC_RELAXED) % submission_history];
+            wait_submission_result(*result);
+            __atomic_store_n(&result->status, static_cast<uint32>(SubmissionStatus::pending), __ATOMIC_RELAXED);
+            __atomic_store_n(&result->value, desc.completion.value, __ATOMIC_RELEASE);
+            MTL4CommitOptions* options = [MTL4CommitOptions new];
+            [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) { store_submission_result(semaphore, result, feedback.error); }];
+            [queue.queue commit:queue.submission count:count options:options];
+            [options release];
+        }
         if (device->shader_validation) os_unfair_lock_unlock(&device->residency_lock);
         [queue.queue signalEvent:queue.completion value:++queue.submitted_value];
         [queue.queue signalEvent:desc.completion.semaphore->event value:desc.completion.value];

@@ -271,6 +271,17 @@ if(APPLE)
     target_link_libraries(test_metal_presentation PRIVATE NoGraphicsAPI::NoGraphicsAPI)
     add_test(NAME test_metal_presentation COMMAND test_metal_presentation)
 
+    set(metal_count_shader ${CMAKE_CURRENT_BINARY_DIR}/shaders/metal_count.metallib)
+    NoGraphicsAPI_compile_metal_fixture(${metal_count_shader} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/metal_count.metal)
+    add_executable(test_metal_submission_status metal_submission_status_test.cpp ${metal_count_shader})
+    NoGraphicsAPI_disable_exceptions(test_metal_submission_status)
+    target_link_libraries(test_metal_submission_status PRIVATE NoGraphicsAPI::NoGraphicsAPI)
+    target_compile_definitions(test_metal_submission_status PRIVATE NOGRAPHICSAPI_METAL_COUNT_SHADER="${metal_count_shader}")
+    add_test(NAME test_metal_submission_status COMMAND test_metal_submission_status)
+    # With --overfill (by hand: it takes all graphics memory for a moment) a submission fails for want of memory.
+    set_tests_properties(test_metal_submission_status PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
+
     add_executable(test_metal_backend metal_backend_test.cpp ${metal_heap_shader} ${metal_draw_shader})
     NoGraphicsAPI_disable_exceptions(test_metal_backend)
     target_link_libraries(test_metal_backend PRIVATE NoGraphicsAPI::NoGraphicsAPI)

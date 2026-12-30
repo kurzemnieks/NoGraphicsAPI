@@ -93,6 +93,14 @@ struct TimelinePoint
     uint64 value = 0;
 };
 
+enum class SubmissionStatus : uint8
+{
+    pending,
+    completed,
+    failed, // Its results are undefined, although its completion value is signaled.
+    device_lost,
+};
+
 struct SubmitDesc
 {
     Span<CommandBuffer* const> commands = {};
@@ -753,6 +761,9 @@ void destroy_swapchain(Swapchain* swapchain) noexcept;
 void destroy_timeline_semaphore(TimelineSemaphore* semaphore) noexcept;
 [[nodiscard]] uint64 timeline_completed_value(const TimelineSemaphore* semaphore) noexcept;
 void wait_timeline(TimelinePoint point) noexcept;
+// How the submission with this completion point ended. Does not wait; a result can follow the signaled value by a moment, so ask again while pending.
+// Ask before 256 later submissions complete on the same semaphore. A failure sets message, which lives as long as the semaphore.
+[[nodiscard]] SubmissionStatus submission_status(TimelinePoint completion, const char** message = nullptr) noexcept;
 void wait_idle(Device* device) noexcept;
 
 // Acquire outside a render pass. Later buffers in the same presentation submission may also access the returned image.
